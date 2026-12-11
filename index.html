@@ -57,6 +57,25 @@
         #output_canvas {
             z-index: 10;
         }
+        #sound-toggle {
+            position: absolute;
+            top: 14px;
+            right: 14px;
+            z-index: 12;
+            font-family: inherit;
+            font-size: 1.1em;
+            font-weight: 700;
+            color: #2b2d42;
+            background: rgba(255, 255, 255, 0.9);
+            border: none;
+            border-radius: 12px;
+            min-height: 48px;
+            padding: 0 16px;
+            box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08);
+            cursor: pointer;
+            touch-action: manipulation;
+        }
+        #sound-toggle.needs-tap { background: #ffc300; }
         #loading {
             position: absolute;
             top: 50%;
@@ -98,6 +117,7 @@
         <video id="webcam" autoplay playsinline></video>
         <canvas id="output_canvas" width="1280" height="720"></canvas>
         <div id="loading">AI 모델을 불러오는 중입니다...</div>
+        <button type="button" id="sound-toggle" class="needs-tap">🔈 눌러서 소리 켜기</button>
     </div>
     <footer>
           <p class="font-bold">Made by <a href="https://litt.ly/dot_connector" target="_blank" rel="noopener noreferrer">김진관 (닷커넥터)</a></p>
@@ -131,6 +151,125 @@
         const p1ButtonList = [], p2ButtonList = [];
         const clickCooldown = 500;
         let p1LastClickTime = 0, p2LastClickTime = 0;
+
+        // ---------- 타자기 소리 (Web Audio로 바로 합성, 파일 없음) ----------
+        // 브라우저는 사용자가 한 번 누르기 전에는 소리를 막으므로, 첫 터치·클릭·키 입력 때 소리를 켠다.
+        const soundBtn = document.getElementById('sound-toggle');
+        let audioCtx = null;
+        let soundOn = true;
+        let noiseBuffer = null;
+
+        function ensureAudio() {
+            const AC = window.AudioContext || window.webkitAudioContext;
+            if (!AC) return;
+            if (!audioCtx) {
+                audioCtx = new AC();
+                const len = Math.floor(audioCtx.sampleRate * 0.2);
+                noiseBuffer = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+                const data = noiseBuffer.getChannelData(0);
+                for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+            }
+            if (audioCtx.state === 'suspended') audioCtx.resume().then(updateSoundBtn, updateSoundBtn);
+            updateSoundBtn();
+        }
+        function audioReady() { return audioCtx && audioCtx.state === 'running'; }
+        function updateSoundBtn() {
+            if (!soundOn) {
+                soundBtn.textContent = '🔇 소리 꺼짐';
+                soundBtn.classList.remove('needs-tap');
+            } else if (audioReady()) {
+                soundBtn.textContent = '🔊 소리 켜짐';
+                soundBtn.classList.remove('needs-tap');
+            } else {
+                soundBtn.textContent = '🔈 눌러서 소리 켜기';
+                soundBtn.classList.add('needs-tap');
+            }
+        }
+        soundBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (soundOn && !audioReady()) { ensureAudio(); return; } // 첫 누름은 소리를 깨우기만
+            soundOn = !soundOn;
+            ensureAudio();
+            updateSoundBtn();
+            if (soundOn) playKeySound(1, 'A');
+        });
+        ['pointerdown', 'touchend', 'keydown'].forEach((type) => {
+            window.addEventListener(type, (e) => {
+                if (e.target === soundBtn) return; // 소리 버튼은 위 click에서 따로 처리
+                ensureAudio();
+            }, { passive: true });
+        });
+
+        // 짧은 잡음 덩어리 하나 (타자 쇠막대가 종이를 때리는 '탁')
+        function click(t, { freq, q = 1.2, gain, decay, rate = 1 }) {
+            const src = audioCtx.createBufferSource();
+            src.buffer = noiseBuffer;
+            src.playbackRate.value = rate;
+            const bp = audioCtx.createBiquadFilter();
+            bp.type = 'bandpass';
+            bp.frequency.value = freq;
+            bp.Q.value = q;
+            const g = audioCtx.createGain();
+            g.gain.setValueAtTime(gain, t);
+            g.gain.exponentialRampToValueAtTime(0.001, t + decay);
+            src.connect(bp).connect(g).connect(audioCtx.destination);
+            src.start(t);
+            src.stop(t + decay + 0.02);
+        }
+        function thunk(t, f0, gain, decay) {
+            const osc = audioCtx.createOscillator();
+            osc.type = 'square';
+            osc.frequency.setValueAtTime(f0, t);
+            osc.frequency.exponentialRampToValueAtTime(f0 * 0.5, t + decay);
+            const lp = audioCtx.createBiquadFilter();
+            lp.type = 'lowpass';
+            lp.frequency.value = 900;
+            const g = audioCtx.createGain();
+            g.gain.setValueAtTime(gain, t);
+            g.gain.exponentialRampToValueAtTime(0.001, t + decay);
+            osc.connect(lp).connect(g).connect(audioCtx.destination);
+            osc.start(t);
+            osc.stop(t + decay + 0.02);
+        }
+        function playKeySound(playerNum, key) {
+            if (!soundOn || !audioReady()) return;
+            const t = audioCtx.currentTime;
+            const jitter = 0.92 + Math.random() * 0.16; // 매번 조금씩 다르게
+            const pitch = playerNum === 1 ? 1 : 1.12;   // 1P·2P 소리를 살짝 다르게
+            if (key === 'SPACE') {
+                // 스페이스바: 넓고 묵직한 '퉁'
+                click(t, { freq: 700 * pitch, q: 0.8, gain: 0.9, decay: 0.09, rate: 0.7 });
+                thunk(t, 140 * pitch, 0.35, 0.08);
+            } else if (key === '⌫') {
+                // 지우기: 캐리지가 한 칸 되돌아가는 짧은 '찍'
+                click(t, { freq: 3200 * jitter, q: 3, gain: 0.6, decay: 0.035, rate: 1.4 });
+                click(t + 0.03, { freq: 2400 * jitter, q: 3, gain: 0.4, decay: 0.03, rate: 1.4 });
+            } else {
+                // 글자 키: 날카로운 '탁' + 몸통이 울리는 '톡'
+                click(t, { freq: 2600 * pitch * jitter, q: 1.5, gain: 1.0, decay: 0.045, rate: 1.2 });
+                thunk(t, 220 * pitch * jitter, 0.25, 0.05);
+            }
+        }
+        function playBell() {
+            if (!soundOn || !audioReady()) return;
+            // 줄 끝을 알리는 타자기 종 '땡' + 캐리지가 돌아가는 소리
+            const t = audioCtx.currentTime;
+            [2093, 2637].forEach((f, i) => {
+                const osc = audioCtx.createOscillator();
+                osc.type = 'sine';
+                osc.frequency.value = f;
+                const g = audioCtx.createGain();
+                g.gain.setValueAtTime(i === 0 ? 0.35 : 0.15, t);
+                g.gain.exponentialRampToValueAtTime(0.001, t + 1.2);
+                osc.connect(g).connect(audioCtx.destination);
+                osc.start(t);
+                osc.stop(t + 1.25);
+            });
+            for (let i = 0; i < 6; i++) {
+                click(t + 0.25 + i * 0.035, { freq: 1500, q: 2, gain: 0.25, decay: 0.03, rate: 1 });
+            }
+        }
+        updateSoundBtn();
         
         class Button {
             constructor(pos, text, size) { this.pos = pos; this.text = text; this.size = size; }
@@ -246,6 +385,7 @@
                         if (playerNum === 1) p1LastClickTime = now; else p2LastClickTime = now;
                         canvasCtx.fillStyle = 'rgba(255, 195, 0, 0.5)';
                         roundRect(canvasCtx, x, y, w, h, 12, true, false);
+                        playKeySound(playerNum, button.text);
                         handleKeyPress(playerNum, button.text);
                     }
                 }
@@ -265,9 +405,11 @@
             if (gameState !== 'playing') return;
             const target = targetWords[round-1];
             if(p1Text === target) {
+                playBell();
                 p1Score++; roundWinner = 1; gameState = 'roundOver';
                 setTimeout(nextRound, 3000);
             } else if (p2Text === target) {
+                playBell();
                 p2Score++; roundWinner = 2; gameState = 'roundOver';
                 setTimeout(nextRound, 3000);
             }
