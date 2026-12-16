@@ -7,10 +7,11 @@
     <!-- Pretendard Font -->
     <link rel="stylesheet" as="style" crossorigin href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css" />
     <!-- MediaPipe Scripts -->
-    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
-    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
-    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
-    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    <!-- 버전 고정: hands.js와 모델 파일(locateFile)이 같은 버전을 받도록 -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3.1675466862/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils@0.6.1675466023/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils@0.3.1675466124/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
     <style>
         body {
             font-family: 'Pretendard', sans-serif;
@@ -85,7 +86,17 @@
             font-weight: 600;
             color: #555;
             z-index: 11;
+            width: 90%;
+            text-align: center;
         }
+        #loading .sub { margin-top: 14px; font-size: 0.55em; font-weight: 500; color: #495057; }
+        #loading.error { font-size: 1.8em; color: #c1121f; }
+        #retry-btn, #restart-btn {
+            font-family: inherit; font-size: 1.3rem; font-weight: 700; color: #fff; background: #6a5acd;
+            border: none; border-radius: 12px; min-height: 52px; padding: 0 28px; margin-top: 22px;
+            cursor: pointer; touch-action: manipulation;
+        }
+        #restart-btn { position: absolute; right: 24px; bottom: 24px; z-index: 12; margin: 0; }
         footer {
             text-align: center;
             margin-top: 20px;
@@ -116,7 +127,12 @@
     <div class="container">
         <video id="webcam" autoplay playsinline></video>
         <canvas id="output_canvas" width="1280" height="720"></canvas>
-        <div id="loading">AI 모델을 불러오는 중입니다...</div>
+        <div id="loading" role="status" aria-live="polite">
+            <div id="loading-title">AI 모델을 불러오는 중입니다...</div>
+            <div id="loading-sub" class="sub"></div>
+            <button type="button" id="retry-btn" hidden>다시 시도</button>
+        </div>
+        <button type="button" id="restart-btn" hidden>다시 하기</button>
         <button type="button" id="sound-toggle" class="needs-tap">🔈 눌러서 소리 켜기</button>
     </div>
     <footer>
@@ -151,6 +167,27 @@
         const p1ButtonList = [], p2ButtonList = [];
         const clickCooldown = 500;
         let p1LastClickTime = 0, p2LastClickTime = 0;
+        let p1WasPinching = false, p2WasPinching = false; // 집는 순간(안 집음 → 집음)에만 입력
+
+        // ---------- 시작·다시 시작 판정 ----------
+        // 손이 잠깐 깜빡여 안 잡혀도(250ms 이내) 판정이 끊기지 않게 한다.
+        const GAME_OVER_HOLD_MS = 5000, LOWER_MS = 500, RAISE_MS = 1000, FLICKER_MS = 250;
+        let gameOverAt = 0;
+        let restartStep = 'wait'; // wait(5초 보여주기) → lower(손 내리기) → raise(손 들고 버티기)
+        const startHold = { since: 0, lastSeen: 0 };
+        const lowerHold = { since: 0, lastSeen: 0 };
+        const raiseHold = { since: 0, lastSeen: 0 };
+        function clearHold(h) { h.since = 0; h.lastSeen = 0; }
+        // 조건이 이어진 시간의 비율(0~1). 조건이 맞는 프레임에서 1이 되면 통과.
+        function updateHold(h, cond, now, needMs) {
+            if (cond) {
+                if (!h.since || now - h.lastSeen > FLICKER_MS) h.since = now;
+                h.lastSeen = now;
+            } else if (h.since && now - h.lastSeen > FLICKER_MS) {
+                clearHold(h);
+            }
+            return h.since ? Math.min(1, (now - h.since) / needMs) : 0;
+        }
 
         // ---------- 타자기 소리 (Web Audio로 바로 합성, 파일 없음) ----------
         // 브라우저는 사용자가 한 번 누르기 전에는 소리를 막으므로, 첫 터치·클릭·키 입력 때 소리를 켠다.
@@ -373,7 +410,11 @@
             let isClicking = distance < 35;
             let now = Date.now();
             let lastClickTime = playerNum === 1 ? p1LastClickTime : p2LastClickTime;
-            
+            // 집고 있는 동안 계속 눌리지 않도록, 막 집은 순간에만 입력한다.
+            const wasPinching = playerNum === 1 ? p1WasPinching : p2WasPinching;
+            if (playerNum === 1) p1WasPinching = isClicking; else p2WasPinching = isClicking;
+            const pinchStarted = isClicking && !wasPinching;
+
             buttonList.forEach(button => {
                 const [x, y] = button.pos;
                 const [w, h] = button.size;
@@ -381,7 +422,7 @@
                     canvasCtx.strokeStyle = '#ffc300';
                     canvasCtx.lineWidth = 4;
                     roundRect(canvasCtx, x, y, w, h, 12, false, true);
-                    if (isClicking && now > lastClickTime + clickCooldown) {
+                    if (pinchStarted && now > lastClickTime + clickCooldown) {
                         if (playerNum === 1) p1LastClickTime = now; else p2LastClickTime = now;
                         canvasCtx.fillStyle = 'rgba(255, 195, 0, 0.5)';
                         roundRect(canvasCtx, x, y, w, h, 12, true, false);
@@ -419,7 +460,7 @@
             p1Text = ""; p2Text = ""; roundWinner = null;
             if (p1Score === winScore || p2Score === winScore) {
                 finalWinner = p1Score > p2Score ? 1 : 2;
-                gameState = 'gameOver';
+                enterGameOver();
                 return;
             }
             if (round < maxRounds) {
@@ -427,7 +468,52 @@
                 gameState = 'playing';
             } else {
                 finalWinner = p1Score > p2Score ? 1 : (p2Score > p1Score ? 2 : 'DRAW');
-                gameState = 'gameOver';
+                enterGameOver();
+            }
+        }
+
+        // 마지막 승자 화면: 최소 5초 보여 준 뒤, 손을 내렸다가 다시 들어야(또는 키·버튼) 새 게임
+        function enterGameOver() {
+            gameState = 'gameOver';
+            gameOverAt = Date.now();
+            restartStep = 'wait';
+            clearHold(lowerHold); clearHold(raiseHold);
+        }
+        function canRestartNow() {
+            return gameState === 'gameOver' && Date.now() - gameOverAt >= GAME_OVER_HOLD_MS;
+        }
+        function restartGame() {
+            restartBtn.hidden = true;
+            clearHold(startHold);
+            resetGame();
+        }
+        function updateGameOver(handCount, now) {
+            if (now - gameOverAt < GAME_OVER_HOLD_MS) return;
+            if (restartStep === 'wait') restartStep = 'lower';
+            if (restartStep === 'lower') {
+                const p = updateHold(lowerHold, handCount === 0, now, LOWER_MS);
+                if (handCount === 0 && p >= 1) { restartStep = 'raise'; clearHold(raiseHold); }
+            } else if (restartStep === 'raise') {
+                const p = updateHold(raiseHold, handCount === 2, now, RAISE_MS);
+                if (handCount === 2 && p >= 1) restartGame();
+            }
+        }
+        const restartBtn = document.getElementById('restart-btn');
+        restartBtn.addEventListener('click', () => { if (canRestartNow()) restartGame(); });
+        window.addEventListener('keydown', (e) => {
+            if (e.target.closest && e.target.closest('button')) return; // 버튼 위의 Enter·Space는 그 버튼이 처리
+            if ((e.key === ' ' || e.key === 'Enter') && canRestartNow()) {
+                e.preventDefault();
+                restartGame();
+            }
+        });
+
+        function drawProgress(p, y) {
+            canvasCtx.fillStyle = 'rgba(255, 255, 255, 0.25)';
+            roundRect(canvasCtx, 440, y, 400, 14, 7, true, false);
+            if (p > 0) {
+                canvasCtx.fillStyle = '#FFC300';
+                roundRect(canvasCtx, 440, y, Math.max(14, 400 * p), 14, 7, true, false);
             }
         }
 
@@ -454,8 +540,25 @@
                     canvasCtx.fillText(`PLAYER ${winner}`, 640, 500);
                  }
                  if(gameState === 'gameOver'){
-                    canvasCtx.font = `50px ${baseFont}`;
-                    canvasCtx.fillText("다시 시작하려면 양손을 모두 들어주세요!", 640, 650);
+                    const now = Date.now();
+                    const left = GAME_OVER_HOLD_MS - (now - gameOverAt);
+                    canvasCtx.fillStyle = 'white';
+                    canvasCtx.font = `bold 38px ${baseFont}`;
+                    if (left > 0) {
+                        canvasCtx.fillText(`${Math.ceil(left / 1000)}초 뒤 새 게임을 시작할 수 있어요`, 640, 600);
+                        drawProgress(1 - left / GAME_OVER_HOLD_MS, 640);
+                    } else if (restartStep === 'raise') {
+                        canvasCtx.fillText("이제 양손을 들고 1초만 그대로 있어 주세요!", 640, 600);
+                        drawProgress(raiseHold.since ? Math.min(1, (now - raiseHold.since) / RAISE_MS) : 0, 640);
+                    } else {
+                        canvasCtx.fillText("새 게임을 하려면 먼저 양손을 내려 주세요", 640, 600);
+                        drawProgress(lowerHold.since ? Math.min(1, (now - lowerHold.since) / LOWER_MS) : 0, 640);
+                    }
+                    if (left <= 0) {
+                        canvasCtx.font = `24px ${baseFont}`;
+                        canvasCtx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+                        canvasCtx.fillText("스페이스바·Enter 키나 '다시 하기' 버튼을 눌러도 돼요", 640, 690);
+                    }
                  }
             } else if (gameState === 'ready'){
                 canvasCtx.font = `800 80px ${baseFont}`;
@@ -464,6 +567,12 @@
                 canvasCtx.fillText("양손을 화면에 보여주면 게임이 시작됩니다.", 640, 380);
                 canvasCtx.font = `40px ${baseFont}`;
                 canvasCtx.fillText("검지와 중지를 붙여서 키를 입력하세요!", 640, 450);
+                if (startHold.since) {
+                    canvasCtx.font = `bold 36px ${baseFont}`;
+                    canvasCtx.fillStyle = '#FFC300';
+                    canvasCtx.fillText("좋아요! 1초만 그대로 있어 주세요", 640, 540);
+                    drawProgress(Math.min(1, (Date.now() - startHold.since) / RAISE_MS), 570);
+                }
             }
         }
         
@@ -525,24 +634,117 @@
                 }
             } else if (gameState === 'ready' || gameState === 'roundOver' || gameState === 'gameOver') {
                 drawOverlay();
-                if(gameState === 'ready' && hands && hands.length === 2) gameState = 'playing';
-                if(gameState === 'gameOver' && hands && hands.length === 2) resetGame();
+                const handCount = hands ? hands.length : 0;
+                const now = Date.now();
+                if (gameState === 'ready') {
+                    // 시작 조건은 그대로(손 2개), 다만 1초 동안 이어져야 시작
+                    const p = updateHold(startHold, handCount === 2, now, RAISE_MS);
+                    if (handCount === 2 && p >= 1) { clearHold(startHold); gameState = 'playing'; }
+                } else if (gameState === 'gameOver') {
+                    updateGameOver(handCount, now);
+                }
             }
+            const showRestart = canRestartNow();
+            if (restartBtn.hidden === showRestart) restartBtn.hidden = !showRestart;
         }
 
-        const hands = new Hands({ locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}` });
-        hands.setOptions({ maxNumHands: 2, modelComplexity: 1, minDetectionConfidence: 0.7, minTrackingConfidence: 0.7 });
-        hands.onResults(onResults);
+        // ---------- 카메라·손 인식 모델 시작 (실패하면 한국어로 안내) ----------
+        const HANDS_BASE = 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/';
+        const loadingTitle = document.getElementById('loading-title');
+        const loadingSub = document.getElementById('loading-sub');
+        const retryBtn = document.getElementById('retry-btn');
+        const MODEL_FAIL = ['손 인식 모델을 불러오지 못했어요.', '인터넷 연결을 확인하고 다시 시도해 주세요.'];
+        let hands = null, keyboardsReady = false, gotFirstResult = false, failed = false;
+        let retryAction = null, slowTimer = 0;
+        const reload = () => location.reload();
 
-        const camera = new Camera(videoElement, {
-            onFrame: async () => { await hands.send({ image: videoElement }); },
-            width: 1280, height: 720
+        // 안내 문구 표시. retry가 있으면 오류로 보고 '다시 시도' 버튼을 띄운다.
+        function showStatus([title, sub = ''], retry = null) {
+            failed = !!retry;
+            if (retry) clearTimeout(slowTimer);
+            loadingElement.style.display = '';
+            loadingElement.classList.toggle('error', !!retry);
+            loadingTitle.textContent = title;
+            loadingSub.textContent = sub;
+            retryAction = retry;
+            retryBtn.hidden = !retry;
+        }
+        retryBtn.addEventListener('click', () => { if (retryAction) retryAction(); });
+        // 모델 파일(.data) 받기가 실패하면 send()가 끝나지 않고 오류만 따로 던져진다
+        window.addEventListener('error', (e) => {
+            if (hands && !gotFirstResult && !failed && /mediapipe/.test(`${e.filename} ${e.message}`)) {
+                e.preventDefault();
+                showStatus(MODEL_FAIL, reload);
+            }
         });
-        camera.start().then(() => {
-            loadingElement.style.display = 'none';
-            createKeyboards();
-            resetGame();
-        });
+
+        function cameraMessage(err) {
+            const name = err && err.name;
+            if (name === 'NotAllowedError' || name === 'SecurityError' || name === 'PermissionDeniedError')
+                return ['카메라 권한을 허용해 주세요', '주소창의 자물쇠 아이콘을 눌러 카메라를 「허용」으로 바꾼 뒤 「다시 시도」를 눌러 주세요.'];
+            if (name === 'NotFoundError' || name === 'OverconstrainedError' || name === 'DevicesNotFoundError')
+                return ['웹캠을 찾지 못했어요', '웹캠이 잘 연결되어 있는지 확인하고 「다시 시도」를 눌러 주세요.'];
+            if (name === 'NotReadableError' || name === 'TrackStartError')
+                return ['다른 프로그램이 카메라를 쓰고 있어요', '줌·팀즈 같은 프로그램이나 카메라를 쓰는 다른 탭을 닫고 「다시 시도」를 눌러 주세요.'];
+            return ['카메라를 켜지 못했어요', '잠시 뒤 「다시 시도」를 누르거나, 크롬 브라우저로 다시 열어 주세요.'];
+        }
+
+        // camera_utils의 Camera와 같은 방식으로 프레임마다 모델에 보낸다.
+        // (Camera.start()는 실패하면 영어 alert 창을 띄우므로 카메라는 직접 켠다.)
+        async function startCamera() {
+            showStatus(['AI 모델을 불러오는 중입니다...']);
+            let stream;
+            try {
+                stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: 1280, height: 720 } });
+            } catch (err) {
+                console.warn('카메라를 켜지 못함:', err);
+                showStatus(cameraMessage(err), startCamera);
+                return;
+            }
+            videoElement.srcObject = stream;
+            videoElement.onloadedmetadata = () => { videoElement.play().catch(() => {}); };
+            if (!keyboardsReady) { keyboardsReady = true; createKeyboards(); resetGame(); }
+            clearTimeout(slowTimer);
+            slowTimer = setTimeout(() => {
+                if (!gotFirstResult && !failed) loadingSub.textContent = '아직 불러오는 중이에요 (처음엔 약 16MB를 받아요)';
+            }, 45000);
+            let lastTime = -1;
+            const loop = async () => {
+                if (failed) return;
+                // 탭이 숨겨져 있으면 모델을 돌리지 않는다
+                if (!document.hidden && !videoElement.paused && videoElement.currentTime !== lastTime) {
+                    lastTime = videoElement.currentTime;
+                    try {
+                        await hands.send({ image: videoElement });
+                    } catch (err) {
+                        console.warn('손 인식 모델 오류:', err);
+                        stream.getTracks().forEach((t) => t.stop());
+                        showStatus(MODEL_FAIL, reload);
+                        return;
+                    }
+                }
+                requestAnimationFrame(loop);
+            };
+            requestAnimationFrame(loop);
+        }
+
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+            showStatus(['이 주소에서는 카메라를 쓸 수 없어요', 'https:// 로 시작하는 주소에서 크롬이나 엣지로 열어 주세요.'], reload);
+        } else if (typeof Hands === 'undefined') {
+            showStatus(MODEL_FAIL, reload);
+        } else {
+            hands = new Hands({ locateFile: (file) => HANDS_BASE + file });
+            hands.setOptions({ maxNumHands: 2, modelComplexity: 1, minDetectionConfidence: 0.7, minTrackingConfidence: 0.7 });
+            hands.onResults((results) => {
+                if (!gotFirstResult) {
+                    gotFirstResult = true;
+                    clearTimeout(slowTimer);
+                    loadingElement.style.display = 'none';
+                }
+                onResults(results);
+            });
+            startCamera();
+        }
     </script>
 </body>
 </html>
