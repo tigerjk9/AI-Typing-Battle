@@ -8,9 +8,6 @@
     <link rel="stylesheet" as="style" crossorigin href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css" />
     <!-- MediaPipe Scripts -->
     <!-- 버전 고정: hands.js와 모델 파일(locateFile)이 같은 버전을 받도록 -->
-    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3.1675466862/camera_utils.js" crossorigin="anonymous"></script>
-    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils@0.6.1675466023/control_utils.js" crossorigin="anonymous"></script>
-    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils@0.3.1675466124/drawing_utils.js" crossorigin="anonymous"></script>
     <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
     <style>
         body {
@@ -482,10 +479,12 @@
         function canRestartNow() {
             return gameState === 'gameOver' && Date.now() - gameOverAt >= GAME_OVER_HOLD_MS;
         }
-        function restartGame() {
+        // startNow: 손으로 다시 시작했을 때는 이미 양손을 1초 들고 있었으니 바로 게임을 시작한다
+        function restartGame(startNow = false) {
             restartBtn.hidden = true;
             clearHold(startHold);
             resetGame();
+            if (startNow) gameState = 'playing';
         }
         function updateGameOver(handCount, now) {
             if (now - gameOverAt < GAME_OVER_HOLD_MS) return;
@@ -495,13 +494,14 @@
                 if (handCount === 0 && p >= 1) { restartStep = 'raise'; clearHold(raiseHold); }
             } else if (restartStep === 'raise') {
                 const p = updateHold(raiseHold, handCount === 2, now, RAISE_MS);
-                if (handCount === 2 && p >= 1) restartGame();
+                if (handCount === 2 && p >= 1) restartGame(true);
             }
         }
         const restartBtn = document.getElementById('restart-btn');
         restartBtn.addEventListener('click', () => { if (canRestartNow()) restartGame(); });
         window.addEventListener('keydown', (e) => {
-            if (e.target.closest && e.target.closest('button')) return; // 버튼 위의 Enter·Space는 그 버튼이 처리
+            // 링크·버튼·입력칸 위의 Enter·Space는 그 요소가 처리(링크는 열리고 버튼은 눌린다)
+            if (e.target.closest && e.target.closest('a[href], button, input, select, textarea, summary, [contenteditable]:not([contenteditable="false"]), [role="button"], [role="link"]')) return;
             if ((e.key === ' ' || e.key === 'Enter') && canRestartNow()) {
                 e.preventDefault();
                 restartGame();
@@ -654,14 +654,15 @@
         const loadingSub = document.getElementById('loading-sub');
         const retryBtn = document.getElementById('retry-btn');
         const MODEL_FAIL = ['손 인식 모델을 불러오지 못했어요.', '인터넷 연결을 확인하고 다시 시도해 주세요.'];
+        const RUN_FAIL = ['게임 도중 손 인식이 멈췄어요.', '「다시 시도」를 누르면 처음부터 다시 시작해요.'];
         let hands = null, keyboardsReady = false, gotFirstResult = false, failed = false;
-        let retryAction = null, slowTimer = 0;
+        let retryAction = null, slowTimer = 0, cameraStream = null;
         const reload = () => location.reload();
 
         // 안내 문구 표시. retry가 있으면 오류로 보고 '다시 시도' 버튼을 띄운다.
         function showStatus([title, sub = ''], retry = null) {
-            failed = !!retry;
-            if (retry) clearTimeout(slowTimer);
+            failed = !!retry; // 오류면 프레임 루프도 멈춘다
+            if (retry) { clearTimeout(slowTimer); stopCamera(); restartBtn.hidden = true; }
             loadingElement.style.display = '';
             loadingElement.classList.toggle('error', !!retry);
             loadingTitle.textContent = title;
@@ -670,6 +671,12 @@
             retryBtn.hidden = !retry;
         }
         retryBtn.addEventListener('click', () => { if (retryAction) retryAction(); });
+        // 오류가 나면 카메라를 끈다(카메라 불이 켜진 채로 남지 않게)
+        function stopCamera() {
+            if (cameraStream) cameraStream.getTracks().forEach((t) => t.stop());
+            cameraStream = null;
+            videoElement.srcObject = null;
+        }
         // 모델 파일(.data) 받기가 실패하면 send()가 끝나지 않고 오류만 따로 던져진다
         window.addEventListener('error', (e) => {
             if (hands && !gotFirstResult && !failed && /mediapipe/.test(`${e.filename} ${e.message}`)) {
@@ -689,9 +696,10 @@
             return ['카메라를 켜지 못했어요', '잠시 뒤 「다시 시도」를 누르거나, 크롬 브라우저로 다시 열어 주세요.'];
         }
 
-        // camera_utils의 Camera와 같은 방식으로 프레임마다 모델에 보낸다.
-        // (Camera.start()는 실패하면 영어 alert 창을 띄우므로 카메라는 직접 켠다.)
+        // 카메라를 직접 켜고 프레임마다 모델에 보낸다.
+        // (MediaPipe의 Camera.start()는 실패하면 영어 alert 창을 띄우므로 쓰지 않는다.)
         async function startCamera() {
+            stopCamera();
             showStatus(['AI 모델을 불러오는 중입니다...']);
             let stream;
             try {
@@ -701,6 +709,8 @@
                 showStatus(cameraMessage(err), startCamera);
                 return;
             }
+            if (failed) { stream.getTracks().forEach((t) => t.stop()); return; }
+            cameraStream = stream;
             videoElement.srcObject = stream;
             videoElement.onloadedmetadata = () => { videoElement.play().catch(() => {}); };
             if (!keyboardsReady) { keyboardsReady = true; createKeyboards(); resetGame(); }
@@ -718,8 +728,7 @@
                         await hands.send({ image: videoElement });
                     } catch (err) {
                         console.warn('손 인식 모델 오류:', err);
-                        stream.getTracks().forEach((t) => t.stop());
-                        showStatus(MODEL_FAIL, reload);
+                        showStatus(gotFirstResult ? RUN_FAIL : MODEL_FAIL, reload);
                         return;
                     }
                 }
