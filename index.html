@@ -645,7 +645,12 @@
                 }
             }
             const showRestart = canRestartNow();
-            if (restartBtn.hidden === showRestart) restartBtn.hidden = !showRestart;
+            if (restartBtn.hidden === showRestart) {
+                restartBtn.hidden = !showRestart;
+                // 소리 버튼을 눌렀다면 포커스가 그대로 남아 있어 스페이스·Enter가 소리 켜고 끄기로 간다.
+                // 다시 시작할 수 있게 되는 순간 포커스를 풀어 준다.
+                if (showRestart && document.activeElement === soundBtn) soundBtn.blur();
+            }
         }
 
         // ---------- 카메라·손 인식 모델 시작 (실패하면 한국어로 안내) ----------
@@ -716,7 +721,9 @@
             if (!keyboardsReady) { keyboardsReady = true; createKeyboards(); resetGame(); }
             clearTimeout(slowTimer);
             slowTimer = setTimeout(() => {
-                if (!gotFirstResult && !failed) loadingSub.textContent = '아직 불러오는 중이에요 (처음엔 약 16MB를 받아요)';
+                if (gotFirstResult || failed) return;
+                loadingSub.textContent = '아직 불러오는 중이에요 (처음엔 약 16MB를 받아요). 너무 오래 걸리면 「다시 시도」를 눌러 주세요.';
+                retryAction = reload; retryBtn.hidden = false;
             }, 45000);
             let lastTime = -1;
             const loop = async () => {
